@@ -966,7 +966,7 @@ def clean_audio_file(path: Path, lrc_mode: str = "standard", dry_run: bool = Fal
     if dry_run:
         return {"path": str(path), "status": "would_clean", "tags": list(updated.keys())}
 
-    tmp_path = path.with_name(f".{path.stem}.nps_tmp_{uuid.uuid4().hex[:8]}{path.suffix}")
+    tmp_path = path.with_name(f".nps_tmp_{uuid.uuid4().hex[:12]}{path.suffix}")
     cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(path), "-map", "0", "-map_metadata", "0", "-c", "copy"]
     if path.suffix.lower() == ".mp3":
         cmd.extend(["-id3v2_version", "3"])
@@ -1005,7 +1005,7 @@ def clean_lrc_file(path: Path, lrc_mode: str = "standard", dry_run: bool = False
     if dry_run:
         return {"path": str(path), "status": "would_clean", "tags": ["lrc_file"]}
 
-    tmp_path = path.with_name(f".{path.stem}.nps_tmp_{uuid.uuid4().hex[:8]}{path.suffix}")
+    tmp_path = path.with_name(f".nps_tmp_{uuid.uuid4().hex[:12]}{path.suffix}")
     try:
         tmp_path.write_text(cleaned + ("\n" if not cleaned.endswith("\n") else ""), encoding=encoding)
         os.replace(tmp_path, path)
@@ -1026,6 +1026,7 @@ def clean_lyrics_target(
 
     audio_files: list[Path] = []
     lrc_files: list[Path] = []
+    error_items: list[dict[str, str]] = []
     if target.is_file():
         ext = target.suffix.lower()
         if ext == ".lrc":
@@ -1035,14 +1036,32 @@ def clean_lyrics_target(
         else:
             raise RuntimeError(f"不支持的文件类型: {target.suffix}")
     else:
-        for p in sorted(target.rglob("*")):
-            if not p.is_file() or p.name.startswith("."):
+        dir_stack: list[Path] = [target]
+        while dir_stack:
+            cur_dir = dir_stack.pop()
+            try:
+                with os.scandir(cur_dir) as it:
+                    entries = sorted(it, key=lambda e: e.name)
+            except OSError as exc:
+                error_items.append({"path": str(cur_dir), "error": str(exc)})
                 continue
-            ext = p.suffix.lower()
-            if ext == ".lrc":
-                lrc_files.append(p)
-            elif ext in _AUDIO_EXTENSIONS:
-                audio_files.append(p)
+            for entry in entries:
+                if entry.name.startswith("."):
+                    continue
+                try:
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                    is_file = entry.is_file(follow_symlinks=False)
+                except OSError as exc:
+                    error_items.append({"path": entry.path, "error": str(exc)})
+                    continue
+                if is_dir:
+                    dir_stack.append(Path(entry.path))
+                elif is_file:
+                    ext = os.path.splitext(entry.name)[1].lower()
+                    if ext == ".lrc":
+                        lrc_files.append(Path(entry.path))
+                    elif ext in _AUDIO_EXTENSIONS:
+                        audio_files.append(Path(entry.path))
 
     if audio_files and (not shutil.which("ffmpeg") or not shutil.which("ffprobe")):
         raise RuntimeError("清洗音频内嵌歌词需要本机安装 ffmpeg 与 ffprobe。")
@@ -1051,7 +1070,6 @@ def clean_lyrics_target(
     cleaned_items: list[dict[str, Any]] = []
     would_clean_items: list[dict[str, Any]] = []
     already_clean = 0
-    error_items: list[dict[str, str]] = []
 
     def _run_one(kind: str, path: Path) -> dict[str, Any]:
         try:
