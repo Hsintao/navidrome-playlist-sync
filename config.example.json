@@ -3,6 +3,7 @@
   "navidrome_url": "http://192.168.1.100:4533",
   "navidrome_user": "your-username",
   "navidrome_password": "your-password",
+  "music_dir": "",
   "embed": true,
   "auto_switch": true,
   "duplicate_policy": "append"

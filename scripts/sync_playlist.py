@@ -20,6 +20,8 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
+import subprocess
 import sys
 import time
 import unicodedata
@@ -75,6 +77,10 @@ _SPACE_RE = re.compile(r"\s+")
 _NON_ALNUM_RE = re.compile(r"[^\w\u4e00-\u9fff]+")
 _VARIANT_KEYWORDS = ("live", "remix", "dj", "伴奏", "纯音乐", "instrumental", "ktv", "翻唱", "cover", "demo", "acoustic")
 _LOSSLESS_SUFFIXES = {"flac", "alac", "wav", "ape", "dsf", "dff", "aiff"}
+_AUDIO_EXTENSIONS = {".flac", ".mp3", ".m4a", ".ogg", ".opus", ".wma", ".wav"}
+_LRC_TIMING_TOKEN_RE = re.compile(r"\[\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?\]")
+_LRC_LEADING_TIMING_RE = re.compile(r"^(?:\[\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?\])+")
+_LRC_META_LINE_RE = re.compile(r"^\[[A-Za-z][A-Za-z0-9_-]*:[^\]]*\]$")
 
 
 @dataclass
@@ -690,6 +696,7 @@ def resolve_config(args: argparse.Namespace) -> dict[str, Any]:
         "navidrome_url": "",
         "navidrome_user": "",
         "navidrome_password": "",
+        "music_dir": "",
         "embed": True,
         "auto_switch": True,
         "duplicate_policy": "append",
@@ -740,6 +747,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         "navidrome_url": args.navidrome_url.rstrip("/"),
         "navidrome_user": args.navidrome_user,
         "navidrome_password": args.navidrome_password,
+        "music_dir": args.music_dir or "",
         "embed": not args.no_embed,
         "auto_switch": not args.no_auto_switch,
         "duplicate_policy": args.mode,
@@ -876,6 +884,252 @@ def resolve_missing_tracks(
     return downloadable, switched, unavailable
 
 
+def clean_lrc_text(raw: str, lrc_mode: str = "standard") -> tuple[str, bool]:
+    """Clean inline [mm:ss.xx] karaoke timestamps from LRC text."""
+    text = raw.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    if not text.strip():
+        return raw, False
+
+    changed = False
+    out_lines: list[str] = []
+    for raw_line in text.split("\n"):
+        stripped = raw_line.strip()
+        if not stripped:
+            out_lines.append("")
+            continue
+        if _LRC_META_LINE_RE.match(stripped):
+            out_lines.append(stripped)
+            continue
+
+        lead = _LRC_LEADING_TIMING_RE.match(stripped)
+        if not lead:
+            out_lines.append(stripped)
+            continue
+
+        rest = stripped[lead.end() :]
+        if _LRC_TIMING_TOKEN_RE.search(rest):
+            changed = True
+            if lrc_mode == "enhanced":
+                cleaned_rest = _LRC_TIMING_TOKEN_RE.sub(
+                    lambda m: f"<{m.group(0)[1:-1]}>",
+                    rest,
+                ).strip()
+            else:
+                cleaned_rest = _LRC_TIMING_TOKEN_RE.sub("", rest).strip()
+            out_lines.append(f"{lead.group(0)}{cleaned_rest}")
+        else:
+            out_lines.append(stripped)
+
+    if not changed:
+        return raw, False
+    return "\n".join(out_lines), True
+
+
+def _is_lyric_tag_key(key: str) -> bool:
+    low = key.strip().lower()
+    return low in {"lyrics", "unsyncedlyrics"} or low.startswith("lyrics-")
+
+
+def probe_audio_info(path: Path) -> tuple[dict[str, str], int]:
+    """Return matching embedded lyric tags and total stream count via ffprobe."""
+    proc = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format_tags:stream_tags", "-show_streams", "-of", "json", str(path)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffprobe 失败: {proc.stderr.strip() or proc.returncode}")
+    data = json.loads(proc.stdout or "{}")
+    lyric_tags: dict[str, str] = {}
+    for src_tags in [data.get("format", {}).get("tags", {})] + [s.get("tags", {}) for s in data.get("streams", [])]:
+        if not isinstance(src_tags, dict):
+            continue
+        for k, v in src_tags.items():
+            if _is_lyric_tag_key(k) and isinstance(v, str) and k not in lyric_tags:
+                lyric_tags[k] = v
+    stream_count = len(data.get("streams", []))
+    return lyric_tags, stream_count
+
+
+def clean_audio_file(path: Path, lrc_mode: str = "standard", dry_run: bool = False) -> dict[str, Any]:
+    lyric_tags, orig_streams = probe_audio_info(path)
+    updated: dict[str, str] = {}
+    for key, val in lyric_tags.items():
+        cleaned, changed = clean_lrc_text(val, lrc_mode=lrc_mode)
+        if changed:
+            updated[key] = cleaned
+
+    if not updated:
+        return {"path": str(path), "status": "already_clean"}
+    if dry_run:
+        return {"path": str(path), "status": "would_clean", "tags": list(updated.keys())}
+
+    tmp_path = path.with_name(f".{path.stem}.nps_tmp_{uuid.uuid4().hex[:8]}{path.suffix}")
+    cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(path), "-map", "0", "-map_metadata", "0", "-c", "copy"]
+    if path.suffix.lower() == ".mp3":
+        cmd.extend(["-id3v2_version", "3"])
+    for key, val in updated.items():
+        cmd.extend(["-metadata", f"{key}={val}"])
+    cmd.append(str(tmp_path))
+
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(f"ffmpeg 写入失败: {proc.stderr.strip() or proc.returncode}")
+        if not tmp_path.is_file() or tmp_path.stat().st_size == 0:
+            raise RuntimeError("ffmpeg 输出文件为空")
+        _, new_streams = probe_audio_info(tmp_path)
+        if orig_streams > 0 and new_streams < orig_streams:
+            raise RuntimeError(f"流数量异常 ({new_streams} < {orig_streams})，已中止替换")
+        os.replace(tmp_path, path)
+        return {"path": str(path), "status": "cleaned", "tags": list(updated.keys())}
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+
+def clean_lrc_file(path: Path, lrc_mode: str = "standard", dry_run: bool = False) -> dict[str, Any]:
+    raw_bytes = path.read_bytes()
+    encoding = "utf-8"
+    try:
+        raw_text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        encoding = "gb18030"
+        raw_text = raw_bytes.decode("gb18030", errors="replace")
+
+    cleaned, changed = clean_lrc_text(raw_text, lrc_mode=lrc_mode)
+    if not changed:
+        return {"path": str(path), "status": "already_clean"}
+    if dry_run:
+        return {"path": str(path), "status": "would_clean", "tags": ["lrc_file"]}
+
+    tmp_path = path.with_name(f".{path.stem}.nps_tmp_{uuid.uuid4().hex[:8]}{path.suffix}")
+    try:
+        tmp_path.write_text(cleaned + ("\n" if not cleaned.endswith("\n") else ""), encoding=encoding)
+        os.replace(tmp_path, path)
+        return {"path": str(path), "status": "cleaned", "tags": ["lrc_file"]}
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+
+def clean_lyrics_target(
+    target: Path,
+    lrc_mode: str = "standard",
+    workers: int = 4,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    if not target.exists():
+        raise RuntimeError(f"路径不存在: {target}")
+
+    audio_files: list[Path] = []
+    lrc_files: list[Path] = []
+    if target.is_file():
+        ext = target.suffix.lower()
+        if ext == ".lrc":
+            lrc_files.append(target)
+        elif ext in _AUDIO_EXTENSIONS:
+            audio_files.append(target)
+        else:
+            raise RuntimeError(f"不支持的文件类型: {target.suffix}")
+    else:
+        for p in sorted(target.rglob("*")):
+            if not p.is_file() or p.name.startswith("."):
+                continue
+            ext = p.suffix.lower()
+            if ext == ".lrc":
+                lrc_files.append(p)
+            elif ext in _AUDIO_EXTENSIONS:
+                audio_files.append(p)
+
+    if audio_files and (not shutil.which("ffmpeg") or not shutil.which("ffprobe")):
+        raise RuntimeError("清洗音频内嵌歌词需要本机安装 ffmpeg 与 ffprobe。")
+
+    tasks: list[tuple[str, Path]] = [("audio", p) for p in audio_files] + [("lrc", p) for p in lrc_files]
+    cleaned_items: list[dict[str, Any]] = []
+    would_clean_items: list[dict[str, Any]] = []
+    already_clean = 0
+    error_items: list[dict[str, str]] = []
+
+    def _run_one(kind: str, path: Path) -> dict[str, Any]:
+        try:
+            if kind == "audio":
+                return clean_audio_file(path, lrc_mode=lrc_mode, dry_run=dry_run)
+            return clean_lrc_file(path, lrc_mode=lrc_mode, dry_run=dry_run)
+        except Exception as exc:
+            return {"path": str(path), "status": "error", "error": str(exc)}
+
+    if tasks:
+        max_workers = max(1, min(workers, len(tasks)))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            for res in pool.map(lambda item: _run_one(*item), tasks):
+                st = res.get("status")
+                if st == "cleaned":
+                    cleaned_items.append(res)
+                elif st == "would_clean":
+                    would_clean_items.append(res)
+                elif st == "already_clean":
+                    already_clean += 1
+                else:
+                    error_items.append({"path": res.get("path", ""), "error": res.get("error", "unknown error")})
+
+    return {
+        "target": str(target),
+        "lrc_mode": lrc_mode,
+        "dry_run": dry_run,
+        "scanned": len(tasks),
+        "audio_files": len(audio_files),
+        "lrc_files": len(lrc_files),
+        "cleaned": len(cleaned_items),
+        "would_clean": len(would_clean_items),
+        "already_clean": already_clean,
+        "errors": len(error_items),
+        "sample_cleaned": (cleaned_items or would_clean_items)[:20],
+        "error_details": error_items[:20],
+    }
+
+
+def cmd_clean_lyrics(args: argparse.Namespace) -> int:
+    cfg = resolve_config(args)
+    raw_target = args.target or cfg.get("music_dir", "")
+    if not str(raw_target).strip():
+        raise RuntimeError("请指定要清洗的文件或曲库目录路径，或在配置中设置 music_dir。")
+
+    target = Path(raw_target).expanduser()
+    report = clean_lyrics_target(
+        target,
+        lrc_mode=args.lrc_mode,
+        workers=args.workers,
+        dry_run=args.dry_run,
+    )
+
+    scanned_navidrome = False
+    if args.scan and not args.dry_run and report["cleaned"] > 0:
+        require_config_fields(cfg, ["navidrome_url", "navidrome_user", "navidrome_password"])
+        nd = NavidromeClient(cfg["navidrome_url"], cfg["navidrome_user"], cfg["navidrome_password"])
+        nd.trigger_scan_and_wait()
+        scanned_navidrome = True
+    report["navidrome_scanned"] = scanned_navidrome
+
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(f"歌词清洗完成 ({report['target']}, 模式: {report['lrc_mode']})")
+        print(f"  扫描文件: {report['scanned']} (音频 {report['audio_files']}, LRC {report['lrc_files']})")
+        if args.dry_run:
+            print(f"  待清洗:   {report['would_clean']}, 已规范: {report['already_clean']}, 错误: {report['errors']}")
+        else:
+            print(f"  已清洗:   {report['cleaned']}, 已规范: {report['already_clean']}, 错误: {report['errors']}")
+        if scanned_navidrome:
+            print("  Navidrome: 已触发并完成扫库刷新")
+        if report["error_details"]:
+            for err in report["error_details"][:5]:
+                print(f"  错误详情: {err['path']} -> {err['error']}")
+    return 0 if report["errors"] == 0 else 1
+
+
 def cmd_sync(args: argparse.Namespace) -> int:
     cfg = resolve_config(args)
     require_config_fields(cfg, ["music_dl_url", "navidrome_url", "navidrome_user", "navidrome_password"])
@@ -931,6 +1185,8 @@ def cmd_sync(args: argparse.Namespace) -> int:
                     wait_skipped_due_to_backlog = True
                 else:
                     queue_completed, _ = wait_for_download_queue(mdl, timeout=args.wait_timeout)
+                    if args.clean_lyrics and str(cfg.get("music_dir", "")).strip():
+                        clean_lyrics_target(Path(cfg["music_dir"]).expanduser(), workers=args.switch_workers)
                     if not args.no_scan:
                         nd.trigger_scan_and_wait()
                         scanned = True
@@ -1046,6 +1302,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_init = sub.add_parser("init", help="写入本地配置文件 (chmod 600)")
     add_common_args(p_init, require_creds=True)
+    p_init.add_argument("--music-dir", default="", help="本地/挂载曲库目录路径（供 clean-lyrics 默认使用）")
     p_init.add_argument("--no-embed", action="store_true", help="下载时不内嵌封面/歌词")
     p_init.add_argument("--no-auto-switch", action="store_true", help="默认关闭缺失歌曲自动检测与跨平台换源")
     p_init.add_argument("--mode", choices=["append", "replace"], default="append", help="同名歌单默认策略")
@@ -1059,6 +1316,15 @@ def build_parser() -> argparse.ArgumentParser:
     add_common_args(p_parse)
     p_parse.add_argument("input", help="歌单 URL 或完整分享文本")
     p_parse.set_defaults(func=cmd_parse)
+
+    p_clean = sub.add_parser("clean-lyrics", help="无损清洗音频内嵌歌词及 .lrc 中多余的逐字时间戳")
+    add_common_args(p_clean)
+    p_clean.add_argument("target", nargs="?", help="目标音频文件、.lrc 文件或曲库目录（默认取配置的 music_dir）")
+    p_clean.add_argument("--lrc-mode", choices=["standard", "enhanced"], default="standard", help="standard 去掉行内时间戳（默认）；enhanced 转为 <mm:ss.xx>")
+    p_clean.add_argument("--workers", type=int, default=4, help="并发处理线程数（默认 4）")
+    p_clean.add_argument("--scan", action="store_true", help="清洗完成后自动触发 Navidrome 扫库刷新缓存")
+    p_clean.add_argument("--dry-run", action="store_true", help="仅检测统计待清洗文件，不修改任何文件")
+    p_clean.set_defaults(func=cmd_clean_lyrics)
 
     p_sync = sub.add_parser("sync", help="解析歌单、去重下载并同步至 Navidrome 歌单")
     add_common_args(p_sync)
@@ -1074,6 +1340,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--no-embed", action="store_true", help="推送下载时不内嵌封面/歌词")
     p_sync.add_argument("--no-auto-switch", action="store_true", help="关闭下载前的音源检测与自动换源")
     p_sync.add_argument("--switch-workers", type=int, default=4, help="并发检测/换源线程数（默认 4）")
+    p_sync.add_argument("--clean-lyrics", action="store_true", help="下载完成后先清洗配置的 music_dir 中异常逐字歌词再扫库")
     p_sync.add_argument("--dry-run", action="store_true", help="仅预演匹配结果，不下载也不修改歌单")
     p_sync.set_defaults(func=cmd_sync)
 

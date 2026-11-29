@@ -73,7 +73,22 @@ Useful flags:
 - `--no-embed`: Skip embedding cover/lyrics on download.
 - `--no-auto-switch`: Skip pre-download `/inspect` and cross-source `/switch_source`.
 - `--switch-workers 4`: Concurrent inspect/switch workers (default 4).
+- `--clean-lyrics`: Clean inline `[mm:ss.xx]` karaoke tags in configured `music_dir` before scanning Navidrome.
 - `--wait-timeout 600`: Max seconds to wait for queue completion.
+
+### 3. Clean Non-Standard Inline Karaoke Lyrics (Optional)
+
+If songs downloaded with embedded lyrics display inline `[00:01.23]` timestamps inside lines in Navidrome players, losslessly rewrite their embedded `lyrics` tag (and `.lrc` sidecars) via `ffmpeg`/`ffprobe`:
+
+```bash
+# Dry-run check on a single file or music library directory
+python3 scripts/sync_playlist.py clean-lyrics "/path/to/music" --dry-run --json
+
+# Clean and trigger Navidrome rescan
+python3 scripts/sync_playlist.py clean-lyrics "/path/to/music" --scan --json
+```
+
+Use `--lrc-mode enhanced` only if the user specifically wants `<mm:ss.xx>` word-by-word Enhanced LRC instead of universal standard line-based LRC (`standard`, default).
 
 ### 3. Handle Queue Backlog Gracefully
 

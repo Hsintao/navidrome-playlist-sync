@@ -74,6 +74,10 @@ python3 "$SCRIPT" sync "https://music.163.com/m/playlist?id=..."
 
 # 5. 下载完成后再次补全歌单（跳过推送下载，直接扫库+追加新歌）
 python3 "$SCRIPT" sync "https://music.163.com/m/playlist?id=..." --no-download
+
+# 6. 无损清洗音频内嵌歌词与 .lrc 中多余的逐字 [mm:ss.xx] 时间戳（需本机有 ffmpeg/ffprobe）
+python3 "$SCRIPT" clean-lyrics "/path/to/music_or_file" --dry-run
+python3 "$SCRIPT" clean-lyrics "/path/to/music_or_file" --scan
 ```
 
 ### 常用参数
