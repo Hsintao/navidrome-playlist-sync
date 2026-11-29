@@ -1,0 +1,89 @@
+# Navidrome Playlist Sync
+
+一个开箱即用的 **Agent Skill + 零依赖 Python CLI**：把歌单链接（或整段分享文本）丢给它，自动通过 [`go-music-dl`](https://github.com/guohuiyuan/go-music-dl) 解析歌单、跳过曲库已有歌曲并推送下载缺失曲目，再在 **Navidrome** 中创建或增量更新同名歌单。
+
+**全程纯后台 HTTP API 调用，无需一直开着浏览器。**
+
+> An Agent Skill & zero-dependency Python CLI to parse external music playlists via `go-music-dl`, download only missing tracks (with 3-layer deduplication), trigger Navidrome scanning, and create/append matching playlists in Navidrome.
+
+---
+
+## 核心特性
+
+- **无需开浏览器**：直接调用 `go-music-dl` 与 Navidrome（OpenSubsonic）HTTP 接口，NAS / 电脑随时运行。
+- **三层去重，不重复下载**：
+  1. **Navidrome 曲库预匹配**：支持简繁体归一化、去括号后缀、多歌手拆分、无损优先，曲库里已有的歌直接复用 `songId`，压根不推送下载。
+  2. **`go-music-dl` 持久化去重**：仅推送缺失歌曲，同时利用 `go-music-dl` 内置的下载去重索引兜底。
+  3. **歌单内去重**：多次运行默认采用 `append` 增量追加模式，自动跳过歌单里已存在的歌曲。
+- **防阻塞智能队列检测**：当 `go-music-dl` 后台已有大量积压任务时，自动跳过长时间阻塞等待，先把已有歌曲同步进 Navidrome 歌单；等后续下载完再补跑一次即可增量补齐。
+- **零第三方依赖**：纯 Python 3.9+ 标准库实现，无须 `pip install`。
+
+---
+
+## 前置要求
+
+1. 已部署 **`go-music-dl`**（Web 模式，建议 `>= 1.1.7`）。
+2. 已部署 **`Navidrome`**，且 `go-music-dl` 的下载目录位于 Navidrome 扫描的音乐库路径内。
+3. 本机已安装 **Python 3.9+**。
+
+---
+
+## 安装为 Agent Skill
+
+将本仓库克隆到你的 Agent Skills 目录（兼容 Antigravity / Claude Code / Codex）：
+
+```bash
+git clone https://github.com/Hsintao/navidrome-playlist-sync.git ~/.agents/skills/navidrome-playlist-sync
+```
+
+---
+
+## 配置（凭据仅存本机）
+
+不要把个人密码写进仓库或 Skill 目录。推荐将配置文件保存在 `~/.config/navidrome-playlist-sync/config.json`：
+
+```bash
+python3 ~/.agents/skills/navidrome-playlist-sync/scripts/sync_playlist.py init \
+  --music-dl-url "http://192.168.1.100:8078/music" \
+  --navidrome-url "http://192.168.1.100:4533" \
+  --navidrome-user "your-username" \
+  --navidrome-password "your-password"
+```
+
+也可以参考 [config.example.json](./config.example.json) 手动编写，或通过环境变量 `MUSIC_DL_URL`、`NAVIDROME_URL`、`NAVIDROME_USER`、`NAVIDROME_PASSWORD` 传入。
+
+---
+
+## 命令行用法
+
+```bash
+SCRIPT=~/.agents/skills/navidrome-playlist-sync/scripts/sync_playlist.py
+
+# 1. 检查两个服务的连通性与队列/曲库状态
+python3 "$SCRIPT" status
+
+# 2. 仅解析歌单（支持直接粘贴平台分享文案）
+python3 "$SCRIPT" parse "分享歌单: 经典粤语金曲 https://music.163.com/m/playlist?id=..."
+
+# 3. 预演匹配结果（不下载、不改歌单）
+python3 "$SCRIPT" sync "https://music.163.com/m/playlist?id=..." --dry-run
+
+# 4. 完整同步（解析 -> 缺失推送下载 -> 扫库 -> 创建/增量追加同名歌单）
+python3 "$SCRIPT" sync "https://music.163.com/m/playlist?id=..."
+
+# 5. 下载完成后再次补全歌单（跳过推送下载，直接扫库+追加新歌）
+python3 "$SCRIPT" sync "https://music.163.com/m/playlist?id=..." --no-download
+```
+
+### 常用参数
+
+| 参数 | 说明 |
+| :--- | :--- |
+| `--name "歌单名"` | 自定义在 Navidrome 中创建的歌单名 |
+| `--mode append \| replace` | `append`（默认）增量追加；`replace` 清空重建 |
+| `--no-download` | 不推送新下载，仅扫库并同步现有匹配曲目 |
+| `--no-wait` | 推送下载后立即结束等待，先把已有歌曲写入歌单 |
+| `--force-wait` | 即使 `go-music-dl` 队列已有大量积压也强制等待完成 |
+| `--max-backlog 200` | 触发跳过阻塞等待的队列积压阈值（默认 `200`） |
+| `--dry-run` | 只分析匹配和缺失数量，不做实际修改 |
+| `--json` | 输出结构化 JSON（便于 Agent 调用解析） |
