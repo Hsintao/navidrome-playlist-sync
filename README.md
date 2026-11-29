@@ -16,6 +16,7 @@
   2. **跨平台自动检测与换源**：对缺失曲目先调用 `/inspect` 检测原平台是否有效或仅限试听；若无版权或仅试听片段，自动通过 `/switch_source` 切换到 QQ / 酷我 / 酷狗等其他可用平台后再推入下载队列。
   3. **`go-music-dl` 持久化去重**：仅推送可下载的缺失歌曲，同时利用 `go-music-dl` 内置的下载去重索引兜底。
   4. **歌单内去重**：多次运行默认采用 `append` 增量追加模式，自动跳过歌单里已存在的歌曲。
+- **失败任务换源重试**：支持拉取 `go-music-dl` 下载队列中所有失败任务，自动切换可用平台并校验后重新入队。
 - **防阻塞智能队列检测**：当 `go-music-dl` 后台已有大量积压任务时，自动跳过长时间阻塞等待，先把已有歌曲同步进 Navidrome 歌单；等后续下载完再补跑一次即可增量补齐。
 - **零第三方依赖**：纯 Python 3.9+ 标准库实现，无须 `pip install`。
 
@@ -78,6 +79,10 @@ python3 "$SCRIPT" sync "https://music.163.com/m/playlist?id=..." --no-download
 # 6. 无损清洗音频内嵌歌词与 .lrc 中多余的逐字 [mm:ss.xx] 时间戳（需本机有 ffmpeg/ffprobe）
 python3 "$SCRIPT" clean-lyrics "/path/to/music_or_file" --dry-run
 python3 "$SCRIPT" clean-lyrics "/path/to/music_or_file" --scan
+
+# 7. 将队列中下载失败的任务自动换源、校验可用性并重新入队
+python3 "$SCRIPT" retry-failed --dry-run --workers 6
+python3 "$SCRIPT" retry-failed --workers 6
 ```
 
 ### 常用参数

@@ -90,7 +90,21 @@ python3 scripts/sync_playlist.py clean-lyrics "/path/to/music" --scan --json
 
 Use `--lrc-mode enhanced` only if the user specifically wants `<mm:ss.xx>` word-by-word Enhanced LRC instead of universal standard line-based LRC (`standard`, default).
 
-### 3. Handle Queue Backlog Gracefully
+### 4. Retry Failed Queue Tasks Across Sources (`retry-failed`)
+
+When `go-music-dl` has `failed` tasks in its download queue (e.g. copyright/VIP errors), fetch all failed tasks, skip any already present in Navidrome, find & inspect working alternatives via `/switch_source` + `/inspect`, re-enqueue them, and remove the superseded failed records:
+
+```bash
+# Dry-run preview
+python3 scripts/sync_playlist.py retry-failed --dry-run --workers 6 --json
+
+# Switch sources, re-enqueue, and clean old failed tasks
+python3 scripts/sync_playlist.py retry-failed --workers 6 --json
+```
+
+Use `--keep-failed` to keep old failed queue entries instead of removing them.
+
+### 5. Handle Queue Backlog Gracefully
 
 If `go-music-dl` has a large existing queue backlog (`wait_skipped_due_to_backlog: true`
 in the JSON output), do **not** block waiting for hours:
@@ -99,7 +113,7 @@ in the JSON output), do **not** block waiting for hours:
 - Tell the user they can re-run with `--no-download` (or full `sync`) once the
   queue finishes to incrementally append the newly downloaded tracks.
 
-### 4. Report Summary
+### 6. Report Summary
 
 Always present a concise summary with:
 - Playlist name and source platform

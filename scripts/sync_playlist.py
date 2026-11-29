@@ -274,6 +274,36 @@ class MusicDLClient:
         raw = self._request(f"/api/downloads/queue?{urllib.parse.urlencode(params)}")
         return json.loads(raw.decode("utf-8"))
 
+    def list_queue_by_status(self, status: str) -> list[dict[str, Any]]:
+        tasks: list[dict[str, Any]] = []
+        seen_ids: set[int] = set()
+        page = 1
+        total_pages = 1
+        while page <= total_pages:
+            res = self.get_queue(page=page, status=status)
+            total_pages = max(1, int(res.get("total_pages") or 1))
+            batch = res.get("tasks") or []
+            if not batch:
+                break
+            for item in batch:
+                tid = item.get("ID")
+                if isinstance(tid, int) and tid not in seen_ids:
+                    seen_ids.add(tid)
+                    tasks.append(item)
+            page += 1
+        return tasks
+
+    def remove_queue_task(self, task_id: int) -> bool:
+        try:
+            self._request(
+                f"/api/downloads/queue/{task_id}",
+                method="DELETE",
+                extra_headers={"X-Requested-With": "XMLHttpRequest"},
+            )
+            return True
+        except Exception:
+            return False
+
     def inspect_song(self, track: PlaylistTrack) -> dict[str, Any]:
         params: dict[str, str] = {
             "id": track.id,
@@ -1148,6 +1178,160 @@ def cmd_clean_lyrics(args: argparse.Namespace) -> int:
     return 0 if report["errors"] == 0 else 1
 
 
+def cmd_retry_failed(args: argparse.Namespace) -> int:
+    cfg = resolve_config(args)
+    require_config_fields(cfg, ["music_dl_url"])
+    mdl = MusicDLClient(cfg["music_dl_url"])
+
+    matcher: TrackMatcher | None = None
+    if not args.skip_navidrome_check:
+        require_config_fields(cfg, ["navidrome_url", "navidrome_user", "navidrome_password"])
+        nd = NavidromeClient(cfg["navidrome_url"], cfg["navidrome_user"], cfg["navidrome_password"])
+        library = nd.load_library()
+        matcher = TrackMatcher(library, nd)
+
+    failed_tasks = mdl.list_queue_by_status("failed")
+    if not failed_tasks:
+        empty_report = {
+            "total_failed_tasks": 0,
+            "unique_failed_songs": 0,
+            "already_in_navidrome": 0,
+            "switched_count": 0,
+            "enqueued_to_music_dl": {"added": 0, "existing": 0},
+            "removed_old_failed": 0,
+            "still_failed_count": 0,
+            "switched_tracks": [],
+            "still_failed_tracks": [],
+        }
+        if args.json:
+            print(json.dumps(empty_report, ensure_ascii=False, indent=2))
+        else:
+            print("go-music-dl 当前没有下载失败的任务。")
+        return 0
+
+    grouped: dict[tuple[str, str], dict[str, Any]] = {}
+    for item in failed_tasks:
+        name = str(item.get("Name") or "").strip()
+        artist = str(item.get("Artist") or "").strip()
+        source = str(item.get("Source") or "").strip()
+        error_msg = str(item.get("Error") or "").strip()
+        tid = item.get("ID")
+        key = (compact_key(name) or name.lower(), compact_key(artist) or artist.lower())
+        entry = grouped.get(key)
+        if entry is None:
+            grouped[key] = {
+                "track": PlaylistTrack(id="", source=source, name=name, artist=artist),
+                "task_ids": [tid] if isinstance(tid, int) else [],
+                "error": error_msg,
+            }
+        else:
+            if isinstance(tid, int) and tid not in entry["task_ids"]:
+                entry["task_ids"].append(tid)
+
+    already_in_navidrome: list[dict[str, Any]] = []
+    to_switch: list[dict[str, Any]] = []
+    cleanup_task_ids: list[int] = []
+
+    for entry in grouped.values():
+        track: PlaylistTrack = entry["track"]
+        if matcher is not None and matcher.match(track) is not None:
+            already_in_navidrome.append({"name": track.name, "artist": track.artist, "source": track.source})
+            cleanup_task_ids.extend(entry["task_ids"])
+        else:
+            to_switch.append(entry)
+
+    def _switch_and_verify(idx: int, entry: dict[str, Any]) -> tuple[int, dict[str, Any], PlaylistTrack | None, str]:
+        track: PlaylistTrack = entry["track"]
+        replacement = mdl.switch_source(track)
+        if replacement is None:
+            return idx, entry, None, "no_alternative_source"
+        if not args.no_verify:
+            info = mdl.inspect_song(replacement)
+            if not (info.get("valid") is True and not info.get("preview_only")):
+                reason = "preview_only" if info.get("preview_only") else str(info.get("status") or "inspect_failed")
+                return idx, entry, None, reason
+        return idx, entry, replacement, ""
+
+    switched_replacements: list[PlaylistTrack] = []
+    switched_tracks: list[dict[str, Any]] = []
+    still_failed_tracks: list[dict[str, Any]] = []
+
+    if to_switch:
+        switch_results: list[tuple[int, dict[str, Any], PlaylistTrack | None, str]] = []
+        max_workers = max(1, min(args.workers, len(to_switch)))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = [pool.submit(_switch_and_verify, i, entry) for i, entry in enumerate(to_switch)]
+            for fut in concurrent.futures.as_completed(futures):
+                switch_results.append(fut.result())
+        switch_results.sort(key=lambda r: r[0])
+
+        for _, entry, replacement, reason in switch_results:
+            track = entry["track"]
+            if replacement is not None:
+                switched_replacements.append(replacement)
+                switched_tracks.append(
+                    {
+                        "name": track.name,
+                        "artist": track.artist,
+                        "from_source": track.source,
+                        "to_source": replacement.source,
+                        "new_id": replacement.id,
+                        "new_name": replacement.name,
+                        "new_artist": replacement.artist,
+                    }
+                )
+                cleanup_task_ids.extend(entry["task_ids"])
+            else:
+                still_failed_tracks.append(
+                    {
+                        "name": track.name,
+                        "artist": track.artist,
+                        "source": track.source,
+                        "error": entry["error"],
+                        "reason": reason,
+                    }
+                )
+
+    embed = cfg.get("embed", True) and not args.no_embed
+    enqueue_result = {"added": 0, "existing": 0}
+    removed_old_failed = 0
+
+    if not args.dry_run:
+        if switched_replacements:
+            enqueue_result = mdl.enqueue_songs(switched_replacements, embed=embed)
+        if not args.keep_failed and cleanup_task_ids:
+            for tid in cleanup_task_ids:
+                if mdl.remove_queue_task(tid):
+                    removed_old_failed += 1
+
+    report = {
+        "dry_run": args.dry_run,
+        "total_failed_tasks": len(failed_tasks),
+        "unique_failed_songs": len(grouped),
+        "already_in_navidrome": len(already_in_navidrome),
+        "switched_count": len(switched_tracks),
+        "enqueued_to_music_dl": enqueue_result,
+        "removed_old_failed": removed_old_failed,
+        "still_failed_count": len(still_failed_tracks),
+        "switched_tracks": switched_tracks,
+        "still_failed_tracks": still_failed_tracks,
+    }
+
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(f"失败队列处理完成 (共 {len(failed_tasks)} 条失败记录，去重后 {len(grouped)} 首):")
+        print(f"  Navidrome 已有跳过: {len(already_in_navidrome)} 首")
+        print(f"  换源成功:           {len(switched_tracks)} 首")
+        for sw in switched_tracks[:10]:
+            print(f"    - {sw['name']} - {sw['artist']}: {sw['from_source']} -> {sw['to_source']}")
+        if not args.dry_run:
+            print(f"  重新推入下载队列:   added={enqueue_result['added']}, existing={enqueue_result['existing']}")
+            print(f"  清理旧失败记录:     {removed_old_failed} 条")
+        print(f"  仍无可用替代源:     {len(still_failed_tracks)} 首")
+    return 0
+
+
 def cmd_sync(args: argparse.Namespace) -> int:
     cfg = resolve_config(args)
     require_config_fields(cfg, ["music_dl_url", "navidrome_url", "navidrome_user", "navidrome_password"])
@@ -1343,6 +1527,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_clean.add_argument("--scan", action="store_true", help="清洗完成后自动触发 Navidrome 扫库刷新缓存")
     p_clean.add_argument("--dry-run", action="store_true", help="仅检测统计待清洗文件，不修改任何文件")
     p_clean.set_defaults(func=cmd_clean_lyrics)
+
+    p_retry = sub.add_parser("retry-failed", help="将下载队列中失败的任务自动换源并重新入队")
+    add_common_args(p_retry)
+    p_retry.add_argument("--workers", type=int, default=4, help="并发换源/检测线程数（默认 4）")
+    p_retry.add_argument("--no-embed", action="store_true", help="重新入队时不内嵌封面/歌词")
+    p_retry.add_argument("--no-verify", action="store_true", help="跳过对新源的 /inspect 可用性校验")
+    p_retry.add_argument("--keep-failed", action="store_true", help="换源成功后保留队列中原来的失败记录")
+    p_retry.add_argument("--skip-navidrome-check", action="store_true", help="跳过检查 Navidrome 曲库是否已存在")
+    p_retry.add_argument("--dry-run", action="store_true", help="仅预演换源结果，不入队也不清理旧记录")
+    p_retry.set_defaults(func=cmd_retry_failed)
 
     p_sync = sub.add_parser("sync", help="解析歌单、去重下载并同步至 Navidrome 歌单")
     add_common_args(p_sync)
