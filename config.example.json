@@ -4,5 +4,6 @@
   "navidrome_user": "your-username",
   "navidrome_password": "your-password",
   "embed": true,
+  "auto_switch": true,
   "duplicate_policy": "append"
 }

@@ -16,9 +16,13 @@ a browser open. Uses 3-layer deduplication:
 
 1. **Pre-match Navidrome library**: Existing tracks are matched first and never
    sent to `go-music-dl`.
-2. **go-music-dl download queue**: Only missing tracks are enqueued (and
-   `go-music-dl` applies its own persistent dedup index).
-3. **Navidrome playlist dedup**: Existing playlist items are skipped when
+2. **Pre-download inspect & cross-source fallback**: Missing tracks are checked
+   with `/inspect`; invalid, copyright-blocked, or `preview_only` tracks are
+   automatically switched via `/switch_source` to another working platform
+   (QQ / Kuwo / Kugou / etc.) before enqueueing.
+3. **go-music-dl download queue**: Only downloadable missing tracks are
+   enqueued (and `go-music-dl` applies its own persistent dedup index).
+4. **Navidrome playlist dedup**: Existing playlist items are skipped when
    appending.
 
 ## Prerequisites
@@ -66,6 +70,9 @@ Useful flags:
 - `--no-download`: Only match existing Navidrome tracks and update the playlist.
 - `--no-wait`: Enqueue missing tracks and immediately sync currently available tracks without waiting.
 - `--force-wait`: Wait even if `go-music-dl` already has a large queue backlog (`> --max-backlog`, default 200).
+- `--no-embed`: Skip embedding cover/lyrics on download.
+- `--no-auto-switch`: Skip pre-download `/inspect` and cross-source `/switch_source`.
+- `--switch-workers 4`: Concurrent inspect/switch workers (default 4).
 - `--wait-timeout 600`: Max seconds to wait for queue completion.
 
 ### 3. Handle Queue Backlog Gracefully
@@ -83,6 +90,7 @@ Always present a concise summary with:
 - Playlist name and source platform
 - Total parsed tracks
 - Already in Navidrome (skipped download)
+- Auto-switched tracks (`from_source -> to_source`) and any unavailable tracks across all platforms
 - Newly queued for download in `go-music-dl`
 - Added to Navidrome playlist (and total tracks now in playlist)
 - Any unmatched tracks (so the user knows what is still downloading or needs manual check)

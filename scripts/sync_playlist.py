@@ -11,6 +11,7 @@ Zero third-party dependencies (Python 3.9+ standard library only).
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 from dataclasses import dataclass, field, asdict
 import hashlib
 from html.parser import HTMLParser
@@ -266,6 +267,72 @@ class MusicDLClient:
             params["status"] = status
         raw = self._request(f"/api/downloads/queue?{urllib.parse.urlencode(params)}")
         return json.loads(raw.decode("utf-8"))
+
+    def inspect_song(self, track: PlaylistTrack) -> dict[str, Any]:
+        params: dict[str, str] = {
+            "id": track.id,
+            "source": track.source,
+            "duration": str(track.duration or 0),
+        }
+        if track.extra:
+            params["extra"] = track.extra
+        path = f"/inspect?{urllib.parse.urlencode(params)}"
+        url = f"{self.base_url}{path}"
+        req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:
+            return {"valid": False, "preview_only": False, "status": "error", "error": str(exc)}
+
+    def switch_source(self, track: PlaylistTrack) -> PlaylistTrack | None:
+        params: dict[str, str] = {
+            "name": track.name,
+            "artist": track.artist,
+            "source": track.source,
+            "duration": str(track.duration or 0),
+        }
+        path = f"/switch_source?{urllib.parse.urlencode(params)}"
+        url = f"{self.base_url}{path}"
+        req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return None
+            return None
+        except Exception:
+            return None
+
+        new_id = str(data.get("id", "")).strip()
+        new_source = str(data.get("source", "")).strip()
+        if not new_id or not new_source:
+            return None
+
+        raw_extra = data.get("extra", "")
+        if isinstance(raw_extra, dict):
+            extra_str = json.dumps(raw_extra, ensure_ascii=False)
+        elif raw_extra is None:
+            extra_str = ""
+        else:
+            extra_str = str(raw_extra)
+
+        try:
+            duration = int(data.get("duration") or track.duration or 0)
+        except (TypeError, ValueError):
+            duration = track.duration
+
+        return PlaylistTrack(
+            id=new_id,
+            source=new_source,
+            name=str(data.get("name") or track.name).strip(),
+            artist=str(data.get("artist") or track.artist).strip(),
+            album=str(data.get("album") or track.album).strip(),
+            duration=duration,
+            cover=str(data.get("cover") or track.cover).strip(),
+            extra=extra_str,
+        )
 
     def parse_playlist(self, playlist_url: str) -> ParsedPlaylist:
         all_tracks: list[PlaylistTrack] = []
@@ -624,6 +691,7 @@ def resolve_config(args: argparse.Namespace) -> dict[str, Any]:
         "navidrome_user": "",
         "navidrome_password": "",
         "embed": True,
+        "auto_switch": True,
         "duplicate_policy": "append",
     }
     candidates = []
@@ -673,6 +741,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         "navidrome_user": args.navidrome_user,
         "navidrome_password": args.navidrome_password,
         "embed": not args.no_embed,
+        "auto_switch": not args.no_auto_switch,
         "duplicate_policy": args.mode,
     }
     target.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -749,6 +818,64 @@ def wait_for_download_queue(mdl: MusicDLClient, timeout: int, poll_interval: flo
         time.sleep(poll_interval)
 
 
+def resolve_missing_tracks(
+    mdl: MusicDLClient,
+    tracks: list[PlaylistTrack],
+    workers: int = 4,
+) -> tuple[list[PlaylistTrack], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Inspect missing tracks and switch invalid/preview-only ones to another source."""
+    if not tracks:
+        return [], [], []
+
+    def _inspect_and_switch(index: int, track: PlaylistTrack) -> tuple[int, PlaylistTrack | None, dict[str, Any] | None, dict[str, Any] | None]:
+        info = mdl.inspect_song(track)
+        if info.get("valid") is True and not info.get("preview_only"):
+            return index, track, None, None
+
+        reason = "preview_only" if info.get("preview_only") else str(info.get("status") or "invalid")
+        replacement = mdl.switch_source(track)
+        if replacement is not None:
+            switch_info = {
+                "name": track.name,
+                "artist": track.artist,
+                "from_source": track.source,
+                "to_source": replacement.source,
+                "new_id": replacement.id,
+                "new_name": replacement.name,
+                "new_artist": replacement.artist,
+                "reason": reason,
+            }
+            return index, replacement, switch_info, None
+
+        unavailable_info = {
+            "name": track.name,
+            "artist": track.artist,
+            "source": track.source,
+            "reason": reason,
+        }
+        return index, None, None, unavailable_info
+
+    results: list[tuple[int, PlaylistTrack | None, dict[str, Any] | None, dict[str, Any] | None]] = []
+    max_workers = max(1, min(workers, len(tracks)))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = [pool.submit(_inspect_and_switch, i, t) for i, t in enumerate(tracks)]
+        for fut in concurrent.futures.as_completed(futures):
+            results.append(fut.result())
+
+    results.sort(key=lambda r: r[0])
+    downloadable: list[PlaylistTrack] = []
+    switched: list[dict[str, Any]] = []
+    unavailable: list[dict[str, Any]] = []
+    for _, resolved_track, sw, unavail in results:
+        if resolved_track is not None:
+            downloadable.append(resolved_track)
+        if sw is not None:
+            switched.append(sw)
+        if unavail is not None:
+            unavailable.append(unavail)
+    return downloadable, switched, unavailable
+
+
 def cmd_sync(args: argparse.Namespace) -> int:
     cfg = resolve_config(args)
     require_config_fields(cfg, ["music_dl_url", "navidrome_url", "navidrome_user", "navidrome_password"])
@@ -761,6 +888,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
     target_name = (args.name or playlist.title).strip()
     mode = args.mode or cfg.get("duplicate_policy", "append")
     embed = cfg.get("embed", True) and not args.no_embed
+    auto_switch = cfg.get("auto_switch", True) and not args.no_auto_switch
 
     # Layer 1: Pre-match against existing Navidrome library
     library = nd.load_library()
@@ -777,6 +905,14 @@ def cmd_sync(args: argparse.Namespace) -> int:
 
     missing_tracks = [playlist.tracks[i] for i in missing_indices]
 
+    downloadable_tracks = missing_tracks
+    switched_tracks: list[dict[str, Any]] = []
+    unavailable_tracks: list[dict[str, Any]] = []
+    if missing_tracks and not args.no_download and auto_switch:
+        downloadable_tracks, switched_tracks, unavailable_tracks = resolve_missing_tracks(
+            mdl, missing_tracks, workers=args.switch_workers
+        )
+
     enqueue_result = {"added": 0, "existing": 0}
     wait_skipped_due_to_backlog = False
     backlog_count = 0
@@ -784,11 +920,11 @@ def cmd_sync(args: argparse.Namespace) -> int:
     scanned = False
 
     if not args.dry_run:
-        # Layer 2: Enqueue only missing tracks to go-music-dl
-        if missing_tracks and not args.no_download:
+        # Layer 2: Enqueue only downloadable missing tracks to go-music-dl
+        if downloadable_tracks and not args.no_download:
             pre_queue = mdl.get_queue(page=1).get("counts", {})
             backlog_count = int(pre_queue.get("waiting", 0)) + int(pre_queue.get("downloading", 0))
-            enqueue_result = mdl.enqueue_songs(missing_tracks, embed=embed)
+            enqueue_result = mdl.enqueue_songs(downloadable_tracks, embed=embed)
 
             if not args.no_wait:
                 if backlog_count > args.max_backlog and not args.force_wait:
@@ -855,6 +991,11 @@ def cmd_sync(args: argparse.Namespace) -> int:
         "matched_in_navidrome": len(matched_map),
         "unique_navidrome_songs": len(ordered_song_ids),
         "missing_before_download": len(missing_tracks),
+        "auto_switch_enabled": auto_switch and not args.no_download,
+        "switched_count": len(switched_tracks),
+        "switched_tracks": switched_tracks,
+        "unavailable_count": len(unavailable_tracks),
+        "unavailable_tracks": unavailable_tracks,
         "enqueued_to_music_dl": enqueue_result,
         "wait_skipped_due_to_backlog": wait_skipped_due_to_backlog,
         "existing_queue_backlog": backlog_count,
@@ -870,6 +1011,12 @@ def cmd_sync(args: argparse.Namespace) -> int:
     else:
         print(f"歌单: {target_name} (来源: {playlist.source}, 共 {len(playlist.tracks)} 首)")
         print(f"  Navidrome 已匹配: {len(matched_map)} 首")
+        if switched_tracks:
+            print(f"  自动换源成功:     {len(switched_tracks)} 首")
+            for sw in switched_tracks[:10]:
+                print(f"    - {sw['name']} - {sw['artist']}: {sw['from_source']} -> {sw['to_source']} ({sw['reason']})")
+        if unavailable_tracks:
+            print(f"  全平台暂无完整源: {len(unavailable_tracks)} 首（已跳过推送）")
         print(f"  缺失推送下载:     added={enqueue_result['added']}, existing_in_queue={enqueue_result['existing']}")
         if wait_skipped_due_to_backlog:
             print(f"  提示: go-music-dl 当前队列已有 {backlog_count} 首积压，未阻塞等待；已先将现存曲库匹配歌曲同步进歌单，下载完成后可带 --no-download 重跑追加。")
@@ -900,6 +1047,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init = sub.add_parser("init", help="写入本地配置文件 (chmod 600)")
     add_common_args(p_init, require_creds=True)
     p_init.add_argument("--no-embed", action="store_true", help="下载时不内嵌封面/歌词")
+    p_init.add_argument("--no-auto-switch", action="store_true", help="默认关闭缺失歌曲自动检测与跨平台换源")
     p_init.add_argument("--mode", choices=["append", "replace"], default="append", help="同名歌单默认策略")
     p_init.set_defaults(func=cmd_init)
 
@@ -924,6 +1072,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--max-backlog", type=int, default=200, help="跳过阻塞等待的队列积压阈值（默认 200）")
     p_sync.add_argument("--wait-timeout", type=int, default=600, help="等待下载队列完成的最大秒数（默认 600）")
     p_sync.add_argument("--no-embed", action="store_true", help="推送下载时不内嵌封面/歌词")
+    p_sync.add_argument("--no-auto-switch", action="store_true", help="关闭下载前的音源检测与自动换源")
+    p_sync.add_argument("--switch-workers", type=int, default=4, help="并发检测/换源线程数（默认 4）")
     p_sync.add_argument("--dry-run", action="store_true", help="仅预演匹配结果，不下载也不修改歌单")
     p_sync.set_defaults(func=cmd_sync)
 
