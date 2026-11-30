@@ -1,0 +1,6 @@
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+TZ=Asia/Shanghai
+
+23 3 * * * root /opt/scripts/clean_lyrics_daily.sh
+17 4 10 * * root /opt/scripts/clean_lyrics_daily.sh --full

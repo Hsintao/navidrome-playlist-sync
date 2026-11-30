@@ -59,96 +59,89 @@ python3 scripts/sync_playlist.py status
 ### 2. Sync a Playlist Link or Share Text
 
 Pass the raw playlist URL or the entire copied share text (e.g. from NetEase /
-QQ Music). Keep the control plane with the agent: the local script handles all
-Navidrome/go-music-dl API calls, playlist updates, and scans. Debian is only an
-SSH file-cleaning worker with a directly mounted library and ffmpeg/ffprobe.
-
-When a sync may add new tracks, preserve the clean-before-scan order with this
-split workflow:
+QQ Music). The agent's local script handles all Navidrome/go-music-dl API calls,
+playlist updates, and scans:
 
 ```bash
-# 1. Agent locally: parse, match, enqueue, and wait, but reserve the scan
 python3 scripts/sync_playlist.py sync "<playlist-url-or-share-text>" \
-  --switch-workers 6 --no-scan --json
-
-# 2. Debian only: clean files; no service credentials or --scan
-ssh nas-root 'python3 /opt/scripts/sync_playlist.py clean-lyrics \
-  "/opt/data/歌曲库2" --workers 4 --json'
-
-# 3. Agent locally: call the Navidrome scan API, rematch, and append tracks
-python3 scripts/sync_playlist.py sync "<playlist-url-or-share-text>" \
-  --no-download --json
+  --switch-workers 6 --json
 ```
 
-Run steps 2–3 only after the relevant download queue has completed. If step 1
-reports backlog or an incomplete queue, defer them as described in section 5.
-Confirm the remote cleaning counts, then the final local `navidrome_scanned`
-and playlist counts before reporting completion.
-
-Keep `sync --clean-lyrics` for an environment where one host intentionally owns
-both API access and file cleaning. It does not delegate cleaning to Debian and
-is not part of this split workflow.
+Routine sync does not invoke lyrics cleaning. Debian runs that independently on
+a daily schedule; see section 3 only when the user explicitly asks to clean,
+inspect cleaning logs, or troubleshoot the schedule.
 
 Useful flags:
 - `--name "Custom Name"`: Override the parsed playlist title.
 - `--mode append|replace`: Default `append` (incrementally add new tracks).
 - `--dry-run`: Parse and match against Navidrome without downloading or modifying playlists.
 - `--no-download`: Only match existing Navidrome tracks and update the playlist.
-- `--no-scan`: Reserve the Navidrome scan during the first pass so remote cleaning can run first.
+- `--no-scan`: Skip the normal Navidrome scan when explicitly requested; routine sync keeps scanning enabled.
 - `--no-wait`: Enqueue missing tracks and immediately sync currently available tracks without waiting.
 - `--force-wait`: Wait even if `go-music-dl` already has a large queue backlog (`> --max-backlog`, default 200).
 - `--no-embed`: Skip embedding cover/lyrics on download.
 - `--no-auto-switch`: Skip pre-download `/inspect` and cross-source `/switch_source`.
 - `--switch-workers 4`: Concurrent inspect/switch workers (default 4; this installation uses 6).
-- `--clean-lyrics`: Clean locally configured `music_dir`; only for a single-host workflow, not the Debian split workflow.
+- `--clean-lyrics`: A separate single-host option, unused in routine sync or the Debian scheduled setup.
 - `--wait-timeout 600`: Max seconds to wait for queue completion.
 
-### 3. Clean Non-Standard Inline Karaoke Lyrics (Optional)
+### 3. Scheduled Lyrics Cleaning and Logs (Only When Explicitly Requested)
 
-If songs display inline `[00:01.23]` timestamps inside lyric lines, losslessly
-rewrite the audio `lyrics` tags and `.lrc` sidecars. `ffmpeg` and `ffprobe`
-must be installed on the machine executing the script, not necessarily on the
-Mac used to launch SSH.
+Debian runs two independent jobs:
 
-#### NAS Debian direct mode (preferred on this installation)
+- **Daily at 03:23 Asia/Shanghai**: `/opt/scripts/clean_lyrics_daily.sh`
+  calculates local midnight and calls `clean-lyrics --since`, content-checking
+  only files created or changed that day.
+- **Monthly on the 10th at 04:17 Asia/Shanghai**:
+  `/opt/scripts/clean_lyrics_daily.sh --full` checks the entire library without
+  `--since` as a periodic integrity sweep.
 
-Use the `nas-root` SSH alias. The script is `/opt/scripts/sync_playlist.py` and
-the directly mounted library is `/opt/data/歌曲库2`. Direct ZFS access avoids
-macOS SMB case-collision, long-path, bandwidth, and timeout problems.
+Old files in daily mode require only directory metadata traversal. Selected
+files in both modes retain the content-based `already_clean` check, and a
+selected audio file's `.lrc` sidecar is included even when older.
 
-Check the execution environment before cleaning:
+Logs persist on the mounted scripts volume:
 
-```bash
-ssh nas-root 'command -v python3 && command -v ffmpeg && command -v ffprobe && \
-  test -w /opt/data/歌曲库2 && test -f /opt/scripts/sync_playlist.py'
+```text
+/opt/scripts/logs/clean-lyrics-YYYY-MM-DD.log
+/opt/scripts/logs/clean-lyrics-full-YYYY-MM-DD.log
 ```
 
-If either media tool is missing, confirm with the user before installing the
-`ffmpeg` package on Debian. A successful preflight prints all three executable
-paths and exits with status 0.
+Check the scheduler or inspect the current day's log when asked:
 
 ```bash
-# Read-only preview; no files are changed
-ssh nas-root 'python3 /opt/scripts/sync_playlist.py clean-lyrics \
-  "/opt/data/歌曲库2" --dry-run --workers 8 --json'
-
-# Clean files in Debian; the agent handles any subsequent Navidrome scan locally
-ssh nas-root 'python3 /opt/scripts/sync_playlist.py clean-lyrics \
-  "/opt/data/歌曲库2" --workers 4 --json'
+ssh nas-root 'service cron status'
+ssh nas-root 'tail -n 100 "/opt/scripts/logs/clean-lyrics-$(date +%F).log"'
 ```
 
-Debian needs no Navidrome or go-music-dl credentials for this role. Keep
-`--scan` off the SSH command: after cleaning finishes, the agent uses its local
-configuration and Navidrome client to trigger and verify any required scan.
+To run today's incremental job or a manual full sweep:
 
-Use `--lrc-mode enhanced` only if the user specifically wants `<mm:ss.xx>`
-word-by-word Enhanced LRC instead of universal standard line-based LRC
-(`standard`, default).
+```bash
+ssh nas-root '/opt/scripts/clean_lyrics_daily.sh'
+ssh nas-root '/opt/scripts/clean_lyrics_daily.sh --full'
+```
 
-Before reporting completion, inspect `cleaned`/`would_clean`, `already_clean`,
-`errors`, and `error_details`. When a scan was requested, separately confirm
-the agent's local Navidrome result; a completed SSH command does not prove that
-Navidrome has scanned the cleaned files.
+Both jobs use the same `flock` lock to prevent overlap and log start time,
+selection mode, JSON counts, errors, and exit code. They do not call
+Navidrome/go-music-dl APIs. If a Navidrome refresh is explicitly needed, the
+agent handles it locally after cleaning.
+
+The active cron file is `/etc/cron.d/navidrome-clean-lyrics`. Reuse the existing
+Docker Compose `command` for restart persistence: install `cron` and `ffmpeg`
+alongside sshd/Python, restore the mounted cron file, run `service cron start`,
+and finally exec sshd. Also restore `/root/.ssh/authorized_keys` from a dedicated
+`ROOT_SSH_PUBLIC_KEY`; it differs from the dev key in this installation. No
+separate entrypoint is needed.
+
+For a custom manual incremental boundary, pass a Unix timestamp to `--since`.
+The `--full` wrapper omits it automatically; a full sweep can take several
+minutes on a large library. Keep `--scan` off Debian commands.
+Use `--lrc-mode enhanced` only when the user specifically wants Enhanced LRC.
+
+Before reporting manual cleaning completion, inspect `selection`,
+`changed_since`, `scanned`, `cleaned`/`would_clean`, `already_clean`, `errors`,
+and `error_details`. In incremental mode, `scanned` is the number of
+content-checked files, not the number of directory entries visited.
 
 #### Local or other-host fallback
 
@@ -218,22 +211,15 @@ share names suggest. Confirm by comparing a known track's `path` from
 If `go-music-dl` has a large existing queue backlog (`wait_skipped_due_to_backlog: true`
 in the JSON output), or new downloads finish after `--no-wait`/`retry-failed`,
 do **not** block waiting for hours. Explain that available tracks were synced
-and the missing tracks remain queued. Once that queue finishes, clean the new
-files before rescanning and appending them:
+and the missing tracks remain queued. Once the queue finishes, run locally:
 
 ```bash
-# Clean first; no standalone scan is needed here
-ssh nas-root 'python3 /opt/scripts/sync_playlist.py clean-lyrics \
-  "/opt/data/歌曲库2" --workers 4 --json'
-
-# Agent locally: trigger the Navidrome scan, rematch, and append tracks
 python3 scripts/sync_playlist.py sync "<playlist-url-or-share-text>" \
   --no-download --json
 ```
 
-Run the standalone cleaner first because `--no-download` does not invoke the
-`sync --clean-lyrics` branch. Confirm zero or explicitly reviewed cleaning
-errors, then confirm `navidrome_scanned: true` and the final playlist counts.
+This triggers the Navidrome scan, rematches, and appends tracks. Lyrics
+cleaning remains independent on the Debian daily schedule.
 
 ### 6. Report Summary
 
@@ -244,5 +230,13 @@ Always present a concise summary with:
 - Auto-switched tracks (`from_source -> to_source`) and any unavailable tracks across all platforms
 - Newly queued for download in `go-music-dl`
 - Added to Navidrome playlist (and total tracks now in playlist)
-- New-track lyrics cleaning and `navidrome_scanned` outcome; for standalone cleaning, include cleaned/error counts
+- `navidrome_scanned` outcome
+- Scheduled cleaning health: **normal / abnormal / unverified**, with the latest available run result
 - Any unmatched tracks (so the user knows what is still downloading or needs manual check)
+
+For the scheduler status, use read-only checks of `service cron status`, both cron
+entries, the cleaning script's executable bit, and available logs. Normal means
+cron is running, both schedules are present, and the latest completed run has
+`errors: 0` plus `exit_code=0`. A missing monthly log before its first scheduled
+run means `not yet run`, not failure. If these checks were not completed, report
+`unverified`. Do not start cleaning merely to produce this report.

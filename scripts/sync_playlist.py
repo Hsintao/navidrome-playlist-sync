@@ -1050,21 +1050,31 @@ def clean_lyrics_target(
     lrc_mode: str = "standard",
     workers: int = 4,
     dry_run: bool = False,
+    changed_since: int | None = None,
 ) -> dict[str, Any]:
     if not target.exists():
         raise RuntimeError(f"路径不存在: {target}")
+    if changed_since is not None and changed_since < 0:
+        raise RuntimeError("changed_since 不能为负数")
 
     audio_files: list[Path] = []
     lrc_files: list[Path] = []
     error_items: list[dict[str, str]] = []
+
+    def add_supported_file(path: Path, modified_at: float) -> None:
+        ext = path.suffix.lower()
+        if changed_since is not None and modified_at < changed_since:
+            return
+        if ext == ".lrc":
+            lrc_files.append(path)
+        elif ext in _AUDIO_EXTENSIONS:
+            audio_files.append(path)
+
     if target.is_file():
         ext = target.suffix.lower()
-        if ext == ".lrc":
-            lrc_files.append(target)
-        elif ext in _AUDIO_EXTENSIONS:
-            audio_files.append(target)
-        else:
+        if ext != ".lrc" and ext not in _AUDIO_EXTENSIONS:
             raise RuntimeError(f"不支持的文件类型: {target.suffix}")
+        add_supported_file(target, target.stat().st_mtime)
     else:
         dir_stack: list[Path] = [target]
         while dir_stack:
@@ -1081,17 +1091,22 @@ def clean_lyrics_target(
                 try:
                     is_dir = entry.is_dir(follow_symlinks=False)
                     is_file = entry.is_file(follow_symlinks=False)
+                    modified_at = entry.stat(follow_symlinks=False).st_mtime if is_file else 0
                 except OSError as exc:
                     error_items.append({"path": entry.path, "error": str(exc)})
                     continue
                 if is_dir:
                     dir_stack.append(Path(entry.path))
                 elif is_file:
-                    ext = os.path.splitext(entry.name)[1].lower()
-                    if ext == ".lrc":
-                        lrc_files.append(Path(entry.path))
-                    elif ext in _AUDIO_EXTENSIONS:
-                        audio_files.append(Path(entry.path))
+                    add_supported_file(Path(entry.path), modified_at)
+
+    if changed_since is not None:
+        known_lrc = set(lrc_files)
+        for audio_path in audio_files:
+            sidecar = audio_path.with_suffix(".lrc")
+            if sidecar not in known_lrc and sidecar.is_file():
+                lrc_files.append(sidecar)
+                known_lrc.add(sidecar)
 
     if audio_files and (not shutil.which("ffmpeg") or not shutil.which("ffprobe")):
         raise RuntimeError("清洗音频内嵌歌词需要本机安装 ffmpeg 与 ffprobe。")
@@ -1127,6 +1142,8 @@ def clean_lyrics_target(
         "target": str(target),
         "lrc_mode": lrc_mode,
         "dry_run": dry_run,
+        "selection": "full" if changed_since is None else "changed_since",
+        "changed_since": changed_since,
         "scanned": len(tasks),
         "audio_files": len(audio_files),
         "lrc_files": len(lrc_files),
@@ -1151,6 +1168,7 @@ def cmd_clean_lyrics(args: argparse.Namespace) -> int:
         lrc_mode=args.lrc_mode,
         workers=args.workers,
         dry_run=args.dry_run,
+        changed_since=args.changed_since,
     )
 
     scanned_navidrome = False
@@ -1523,6 +1541,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_common_args(p_clean)
     p_clean.add_argument("target", nargs="?", help="目标音频文件、.lrc 文件或曲库目录（默认取配置的 music_dir）")
     p_clean.add_argument("--lrc-mode", choices=["standard", "enhanced"], default="standard", help="standard 去掉行内时间戳（默认）；enhanced 转为 <mm:ss.xx>")
+    p_clean.add_argument("--since", dest="changed_since", type=int, default=None, metavar="UNIX_SECONDS", help="仅检查修改时间不早于此 Unix 秒时间戳的文件；不传则全量检查")
     p_clean.add_argument("--workers", type=int, default=4, help="并发处理线程数（默认 4）")
     p_clean.add_argument("--scan", action="store_true", help="清洗完成后自动触发 Navidrome 扫库刷新缓存")
     p_clean.add_argument("--dry-run", action="store_true", help="仅检测统计待清洗文件，不修改任何文件")

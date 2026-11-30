@@ -70,28 +70,40 @@ python3 "$SCRIPT" parse "分享歌单: 经典粤语金曲 https://music.163.com/
 # 3. 预演匹配结果（不下载、不改歌单）
 python3 "$SCRIPT" sync "https://music.163.com/m/playlist?id=..." --dry-run
 
-# 4. 新增歌曲完整同步：agent 负责 API，Debian 只负责歌词清洗
-# 第一步暂不扫库，为远端清洗保留顺序
-python3 "$SCRIPT" sync "https://music.163.com/m/playlist?id=..." --switch-workers 6 --no-scan --json
-ssh nas-root 'python3 /opt/scripts/sync_playlist.py clean-lyrics "/opt/data/歌曲库2" --workers 4 --json'
-# 第三步由 agent 本地调用 Navidrome API 扫库并更新歌单
+# 4. 完整同步（agent 本地访问 API；正常扫库，不夹带歌词清洗）
+python3 "$SCRIPT" sync "https://music.163.com/m/playlist?id=..." --switch-workers 6 --json
+
+# 5. 队列完成后补全歌单（agent 本地扫库并追加）
 python3 "$SCRIPT" sync "https://music.163.com/m/playlist?id=..." --no-download --json
 
-# 5. 积压队列的新歌下载完成后，同样先远端清洗，再由 agent 本地扫库补歌单
-ssh nas-root 'python3 /opt/scripts/sync_playlist.py clean-lyrics "/opt/data/歌曲库2" --workers 4 --json'
-python3 "$SCRIPT" sync "https://music.163.com/m/playlist?id=..." --no-download --json
-
-# 6. 无损清洗音频内嵌歌词与 .lrc 中多余的逐字 [mm:ss.xx] 时间戳
-# ffmpeg/ffprobe 只需安装在运行脚本的机器上；Debian 不需要任何服务凭据
-python3 "$SCRIPT" clean-lyrics "/path/to/music_or_file" --dry-run
-ssh nas-root 'python3 /opt/scripts/sync_playlist.py clean-lyrics "/opt/data/歌曲库2" --dry-run --workers 8 --json'
-ssh nas-root 'python3 /opt/scripts/sync_playlist.py clean-lyrics "/opt/data/歌曲库2" --workers 4 --json'
+# 6. Debian 定时歌词清洗，与歌单同步解耦
+# 每天 03:23：当天增量；每月 10 日 04:17：全量清洗
+# 增量日志：/opt/scripts/logs/clean-lyrics-YYYY-MM-DD.log
+# 全量日志：/opt/scripts/logs/clean-lyrics-full-YYYY-MM-DD.log
+ssh nas-root 'service cron status'
+ssh nas-root 'tail -n 100 "/opt/scripts/logs/clean-lyrics-$(date +%F).log"'
+# 手动执行今天的增量任务
+ssh nas-root '/opt/scripts/clean_lyrics_daily.sh'
+# 手动执行全量清洗（不带 --since，大曲库耗时较长）
+ssh nas-root '/opt/scripts/clean_lyrics_daily.sh --full'
 # 清洗后如需扫库，由 agent 在本地通过 Navidrome API 触发
 
 # 7. 将队列中下载失败的任务自动换源、校验可用性并重新入队
 python3 "$SCRIPT" retry-failed --dry-run --workers 6
 python3 "$SCRIPT" retry-failed --workers 6
 ```
+
+### Debian 定时任务持久化
+
+当前定时配置为 `/etc/cron.d/navidrome-clean-lyrics`，执行脚本和日志均位于挂载的 `/opt/scripts`。复用 mini-debian 现有 Compose `command`：安装 `cron`、`ffmpeg`、sshd 和 Python，恢复 root 的独立 `ROOT_SSH_PUBLIC_KEY`，并在最终 `exec /usr/sbin/sshd -D -e` 前执行：
+
+```bash
+install -m 0644 /opt/scripts/clean-lyrics.cron /etc/cron.d/navidrome-clean-lyrics
+chmod 0755 /opt/scripts/clean_lyrics_daily.sh
+service cron start
+```
+
+不需要单独设置 `entrypoint`。定时清洗不读取服务凭据，也不调用 Navidrome/go-music-dl API。
 
 ### 常用参数
 
@@ -101,7 +113,8 @@ python3 "$SCRIPT" retry-failed --workers 6
 | `--mode append \| replace` | `append`（默认）增量追加；`replace` 清空重建 |
 | `--no-download` | 不推送新下载，仅扫库并同步现有匹配曲目 |
 | `--no-wait` | 推送下载后立即结束等待，先把已有歌曲写入歌单 |
-| `--no-scan` | 首次同步暂不扫库，供 agent 先调用 Debian 清洗新增文件 |
+| `--no-scan` | 明确指定时跳过本次 Navidrome 扫库；日常同步不使用 |
+| `--since UNIX_SECONDS` | `clean-lyrics` 只内容检查修改时间不早于该时间戳的文件；不传则全量检查 |
 | `--no-auto-switch` | 关闭缺失曲目的音源检测与自动跨平台换源 |
 | `--clean-lyrics` | 仅在同一主机同时负责 API 与本地文件清洗时使用；NAS 分工模式不使用 |
 | `--switch-workers 4` | 并发检测/换源线程数（默认 `4`） |
